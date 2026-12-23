@@ -13710,7 +13710,7 @@ t.sheetStubs=true}if(t.type=="array"){t.type="binary";var a=xk(e,t);t.type="arra
     }
   }
 
-  async function recompute(reason) {
+  async function recompute(reason, resuming = false) {
     ensureGlInitialized(false);
     state.runResult = HFOC_TAX.runAllDeclarations(state.dataset, state.rules, HFOC_CLASSIFIER, HFOC_RULES);
     state.auditResult = HFOC_AUDIT.runCrossAudit(state.dataset, state.runResult);
@@ -13719,6 +13719,7 @@ t.sheetStubs=true}if(t.type=="array"){t.type="binary";var a=xk(e,t);t.type="arra
       mukellef: state.dataset.mukellef,
       ozet: Object.fromEntries(Object.entries(state.runResult.beyannameler).map(([k, v]) => [k, { m: v.matrah, h: v.hesaplananVergi, o: v.odenecekVergi, d: v.devredenTutar }]))
     });
+    if (resuming) return render();
     state.history.push({
       ver: state.history.length + 1,
       ts: state.runResult.computedAt,
@@ -13744,6 +13745,57 @@ t.sheetStubs=true}if(t.type=="array"){t.type="binary";var a=xk(e,t);t.type="arra
   if (typeof window !== 'undefined') window.HFOC_ASSERT_PERSISTENCE = assertSqlitePersistenceAllowed;
 
   /* ===== AUTH & LOGIN ANIMATION ===== */
+  // Standalone portal only. Server authentication remains independent.
+  const tabKey = 'hfoc.tab.v1';
+  const grantPrefix = 'hfoc.resume.v1.';
+  const ttl = 8 * 60 * 60 * 1000;
+  let grantKey = null;
+  function clearTab() {
+    try { sessionStorage.removeItem(tabKey); } catch (_) {}
+    try { if (grantKey) localStorage.removeItem(grantKey); } catch (_) {}
+    grantKey = null;
+  }
+  async function accountStamp(u) {
+    return HFOC_STORE.sha256Hex([u.email, u.role, u.createdAt, u.salt, u.hash]);
+  }
+  async function startTab() {
+    clearTab();
+    if (HFOC_STORE.getStorageMode().mode !== 'INDEXEDDB_LOCAL') return;
+    try {
+      for (const key of Object.keys(localStorage).filter(k => k.startsWith(grantPrefix))) {
+        try {
+          if (!(JSON.parse(localStorage.getItem(key))?.until > Date.now())) localStorage.removeItem(key);
+        } catch (_) { localStorage.removeItem(key); }
+      }
+      const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2, '0')).join('');
+      const stamp = await accountStamp(state.user);
+      grantKey = grantPrefix + await HFOC_STORE.sha256Hex(token);
+      localStorage.setItem(grantKey, JSON.stringify({ stamp, until: Date.now() + ttl }));
+      sessionStorage.setItem(tabKey, JSON.stringify({ token, page: state.activePage }));
+    } catch (_) { clearTab(); }
+  }
+  async function resumeTab() {
+    if (HFOC_STORE.getStorageMode().mode !== 'INDEXEDDB_LOCAL') return;
+    try {
+      const tab = JSON.parse(sessionStorage.getItem(tabKey));
+      if (!tab) return;
+      if (!/^[a-f0-9]{64}$/.test(tab.token)) return clearTab();
+      grantKey = grantPrefix + await HFOC_STORE.sha256Hex(tab.token);
+      const grant = JSON.parse(localStorage.getItem(grantKey));
+      if (!Number.isFinite(grant?.until) || grant.until <= Date.now() || grant.until > Date.now() + ttl) return clearTab();
+      for (const user of state.users) {
+        if (await accountStamp(user) !== grant.stamp) continue;
+        state.user = user;
+        state.activePage = MENU.some(m => m.id === tab.page) ? tab.page : 'anasayfa';
+        await recompute('Oturum devamı', true);
+        $('hf-login-screen').hidden = true;
+        if ($('hf-landing-screen')) $('hf-landing-screen').hidden = true;
+        $('hf-erp-app').hidden = false;
+        return;
+      }
+    } catch (_) { state.user = null; state.activePage = 'anasayfa'; }
+    clearTab();
+  }
   async function initAuth() {
     const saved = await HFOC_STORE.kvGet('app_state_v1', null);
     if (saved && saved.users && saved.users.length) {
@@ -13895,8 +13947,11 @@ t.sheetStubs=true}if(t.type=="array"){t.type="binary";var a=xk(e,t);t.type="arra
       $('hf-login-screen').hidden = true;
       if ($('hf-landing-screen')) $('hf-landing-screen').hidden = true;
       $('hf-erp-app').hidden = false;
+      $('login-pass').value = '';
       await recompute('Oturum açılış hesaplaması');
+      await startTab();
     });
+    await resumeTab();
   }
 
   /* ===== EVIDENCE DRILL-DOWN DRAWER (BÖLÜM 9 & 18) ===== */
@@ -14729,6 +14784,8 @@ t.sheetStubs=true}if(t.type=="array"){t.type="binary";var a=xk(e,t);t.type="arra
     });
 
     bind('btn-logout', () => {
+      clearTab();
+      state.activePage = 'anasayfa';
       state.user = null;
       $('hf-erp-app').hidden = true;
       $('hf-login-screen').hidden = false;
@@ -14738,6 +14795,12 @@ t.sheetStubs=true}if(t.type=="array"){t.type="binary";var a=xk(e,t);t.type="arra
 
   function render() {
     if (!state.user || !state.runResult) return;
+    if (grantKey) {
+      try {
+        const tab = JSON.parse(sessionStorage.getItem(tabKey));
+        if (tab && tab.page !== state.activePage) sessionStorage.setItem(tabKey, JSON.stringify({token: tab.token, page: state.activePage}));
+      } catch (_) {}
+    }
     renderChrome();
     $('erp-content').innerHTML = (state.dataset.sentetik
       ? `<div class="erp-banner"><span><strong>SENTETİK TEST VERİSİ AKTİF:</strong> ${esc(state.dataset.mukellef.unvan)} — Gerçek mükellef verisi değildir.</span><span>Mevzuat: ${esc(HFOC_RULES.META.gibKilavuz)} · Çevrimdışı VUK/MSUGT Taslak ERP (Canlı GİB gönderimi, canlı banka API ve TFRS/BOBİ FRS kapsam dışıdır)</span></div>`
